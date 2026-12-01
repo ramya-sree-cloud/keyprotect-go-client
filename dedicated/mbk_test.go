@@ -495,47 +495,6 @@ func newTestAPI(t *testing.T, handler http.HandlerFunc) *KeyProtectCryptoUnitAPI
 	return &KeyProtectCryptoUnitAPI{Service: svc, instanceID: "inst-1", logger: quietLogger()}
 }
 
-func TestGetMasterKeyState(t *testing.T) {
-	api := newTestAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, http.MethodGet, r.Method)
-		assert.Equal(t, "/api/v1/crypto_units/cu-1/master_key", r.URL.Path)
-		assert.Equal(t, "cu-1", r.Header.Get("Crypto-Unit-ID"))
-		assert.Equal(t, "inst-1", r.Header.Get("Instance-ID"))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"hashed_MK":"ABC","rotation_count":3,"allow_import":false,"is_import_successful":true}`))
-	})
-	state, err := api.GetMasterKeyState("cu-1")
-	require.NoError(t, err)
-	require.NotNil(t, state.HashedMBK)
-	assert.Equal(t, "ABC", *state.HashedMBK)
-	assert.Equal(t, 3, state.RotationCount)
-	require.NotNil(t, state.AllowImport)
-	assert.False(t, *state.AllowImport)
-
-	_, err = api.GetMasterKeyState("")
-	assert.Error(t, err)
-}
-
-func TestGetMasterKeyState_NullHash(t *testing.T) {
-	api := newTestAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"hashed_MK":null,"rotation_count":0}`))
-	})
-	state, err := api.GetMasterKeyState("cu-1")
-	require.NoError(t, err)
-	assert.Nil(t, state.HashedMBK)
-}
-
-func TestGetMasterKeyState_ServerError(t *testing.T) {
-	api := newTestAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"error":"not found"}`))
-	})
-	_, err := api.GetMasterKeyState("cu-1")
-	assert.Error(t, err)
-}
-
 func TestRotateAndSyncRecordRequests(t *testing.T) {
 	var gotPath string
 	var gotBody map[string]any

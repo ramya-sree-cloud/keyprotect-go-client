@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/IBM/go-sdk-core/v5/core"
 	keyprotect_dedicated "github.com/IBM/keyprotect-go-client/dedicated"
@@ -355,6 +359,245 @@ func TestThresholdConfigResponseUnmarshal(t *testing.T) {
 	assert.Equal(t, "c2NmRGF0YQ==", cfg.SignedConfigContent)
 	assert.Equal(t, 2, cfg.SignatureThreshold)
 	assert.Equal(t, 3, cfg.RevocationThreshold)
+}
+
+// newMBKTestClient creates a client whose management service is the given handler.
+// Passing the region and instance ID keeps the client from parsing them out of the URL.
+func newMBKTestClient(t *testing.T, handler http.HandlerFunc) *keyprotect_dedicated.KeyProtectCryptoUnitAPI {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	client, disconnect, err := keyprotect_dedicated.NewKeyProtectCryptoUnitAPI(&keyprotect_dedicated.KeyProtectCryptoUnitAPIOptions{
+		URL:           srv.URL,
+		Region:        "test",
+		InstanceID:    "inst-1",
+		Authenticator: &core.NoAuthAuthenticator{},
+	})
+	require.NoError(t, err, "should create client successfully")
+	t.Cleanup(disconnect)
+	return client
+}
+
+// TestMasterKeyConstants guards the slot numbers, record-sync actions and the
+// distinct rotation errors that callers branch on with errors.Is.
+func TestMasterKeyConstants(t *testing.T) {
+	assert.Equal(t, 3, keyprotect_dedicated.MBKSlotActive)
+	assert.Equal(t, 8, keyprotect_dedicated.MBKSlotBackup)
+	assert.Equal(t, "seeded", keyprotect_dedicated.RecordSyncActionSeeded)
+	assert.Equal(t, "repaired", keyprotect_dedicated.RecordSyncActionRepaired)
+	assert.Equal(t, "no-op", keyprotect_dedicated.RecordSyncActionNoOp)
+
+	errs := []error{
+		keyprotect_dedicated.ErrMBKRotationIncomplete,
+		keyprotect_dedicated.ErrMBKRecordSyncRequired,
+		keyprotect_dedicated.ErrMBKOutOfSync,
+		keyprotect_dedicated.ErrMBKSeedFailed,
+	}
+	for i, a := range errs {
+		wrapped := fmt.Errorf("crypto unit cu-1: %w", a)
+		for j, b := range errs {
+			assert.Equal(t, i == j, errors.Is(wrapped, b), "errors %d and %d", i, j)
+		}
+	}
+}
+
+// TestCryptoUnitMBKStateUnmarshal tests decoding of the master key state response
+func TestCryptoUnitMBKStateUnmarshal(t *testing.T) {
+	body := `{
+		"hashed_MK": "ABC",
+		"rotation_count": 2,
+		"last_rotation_timestamp": "2025-03-04T05:06:07Z",
+		"allow_frequent_rotation": true,
+		"last_recrypt_slot_no": 9,
+		"is_import_successful": false,
+		"allow_import": false,
+		"backup_slot_hash": "DEF",
+		"backup_slot_number": 10
+	}`
+	var state keyprotect_dedicated.CryptoUnitMBKState
+	require.NoError(t, json.Unmarshal([]byte(body), &state))
+
+	require.NotNil(t, state.HashedMBK)
+	assert.Equal(t, "ABC", *state.HashedMBK)
+	assert.Equal(t, 2, state.RotationCount)
+	require.NotNil(t, state.LastRotationTimestamp)
+	assert.Equal(t, time.Date(2025, 3, 4, 5, 6, 7, 0, time.UTC), state.LastRotationTimestamp.UTC())
+	require.NotNil(t, state.AllowFrequentRotation)
+	assert.True(t, *state.AllowFrequentRotation)
+	require.NotNil(t, state.LastRecryptSlotNo)
+	assert.Equal(t, 9, *state.LastRecryptSlotNo)
+	require.NotNil(t, state.IsImportSuccessful)
+	assert.False(t, *state.IsImportSuccessful)
+	require.NotNil(t, state.AllowImport)
+	assert.False(t, *state.AllowImport)
+	assert.Equal(t, "DEF", state.BackupSlotHash)
+	assert.Equal(t, 10, state.BackupSlotNumber)
+
+	// A unit that was never seeded has no hash, and the optional fields are absent.
+	var fresh keyprotect_dedicated.CryptoUnitMBKState
+	require.NoError(t, json.Unmarshal([]byte(`{"hashed_MK":null,"rotation_count":0}`), &fresh))
+	assert.Nil(t, fresh.HashedMBK)
+	assert.Nil(t, fresh.AllowImport)
+	assert.Nil(t, fresh.IsImportSuccessful)
+}
+
+// TestGetMasterKeyState tests the request and the decoding of the response
+func TestGetMasterKeyState(t *testing.T) {
+	t.Run("decodes the state", func(t *testing.T) {
+		client := newMBKTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodGet, r.Method)
+			assert.Equal(t, "/api/v1/crypto_units/cu-1/master_key", r.URL.Path)
+			assert.Equal(t, "cu-1", r.Header.Get("Crypto-Unit-ID"))
+			assert.Equal(t, "inst-1", r.Header.Get("Instance-ID"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"hashed_MK":"ABC","rotation_count":3,"allow_import":false,"is_import_successful":true}`))
+		})
+
+		state, err := client.GetMasterKeyState("cu-1")
+		require.NoError(t, err)
+		require.NotNil(t, state.HashedMBK)
+		assert.Equal(t, "ABC", *state.HashedMBK)
+		assert.Equal(t, 3, state.RotationCount)
+		require.NotNil(t, state.AllowImport)
+		assert.False(t, *state.AllowImport)
+
+		state, err = client.GetMasterKeyStateWithContext(context.Background(), "cu-1")
+		require.NoError(t, err)
+		assert.Equal(t, 3, state.RotationCount)
+	})
+
+	t.Run("a unit that was never seeded has no hash", func(t *testing.T) {
+		client := newMBKTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"hashed_MK":null,"rotation_count":0}`))
+		})
+		state, err := client.GetMasterKeyState("cu-1")
+		require.NoError(t, err)
+		assert.Nil(t, state.HashedMBK)
+	})
+
+	t.Run("empty crypto unit ID", func(t *testing.T) {
+		client := &keyprotect_dedicated.KeyProtectCryptoUnitAPI{}
+		_, err := client.GetMasterKeyState("")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cryptoUnitID")
+	})
+
+	t.Run("server error", func(t *testing.T) {
+		client := newMBKTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not found"}`))
+		})
+		_, err := client.GetMasterKeyState("cu-1")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cu-1")
+	})
+}
+
+// TestRotateMasterKeyValidation tests that rotation rejects a bad request
+// before it needs a session, the management service or the native library.
+func TestRotateMasterKeyValidation(t *testing.T) {
+	// A zero-value client is enough: validation fails before any API call.
+	client := &keyprotect_dedicated.KeyProtectCryptoUnitAPI{}
+	existing := filepath.Join(t.TempDir(), "share.key")
+	require.NoError(t, os.WriteFile(existing, []byte("x"), 0o600))
+
+	tests := []struct {
+		name        string
+		ids         []string
+		spec        *keyprotect_dedicated.MasterKeyPartsSpec
+		errContains string
+	}{
+		{name: "no crypto units", ids: nil, spec: &keyprotect_dedicated.MasterKeyPartsSpec{KeyShareFiles: []string{existing}}, errContains: "at least one crypto unit"},
+		{name: "nil spec", ids: []string{"cu-1"}, spec: nil, errContains: "cannot be nil"},
+		{name: "no key shares", ids: []string{"cu-1"}, spec: &keyprotect_dedicated.MasterKeyPartsSpec{}, errContains: "KeyShareFiles is required"},
+		{name: "missing key share file", ids: []string{"cu-1"}, spec: &keyprotect_dedicated.MasterKeyPartsSpec{KeyShareFiles: []string{filepath.Join(t.TempDir(), "nope.key") + "#pw"}}, errContains: "GenerateMasterKey"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			results, err := client.RotateMasterKeyOnCryptoUnits(context.Background(), tt.ids, tt.spec)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errContains)
+			assert.Empty(t, results)
+
+			if len(tt.ids) == 1 {
+				res, err := client.RotateMasterKeyWithContext(context.Background(), tt.ids[0], tt.spec)
+				require.Error(t, err)
+				assert.Nil(t, res)
+				res, err = client.RotateMasterKey(tt.ids[0], tt.spec)
+				require.Error(t, err)
+				assert.Nil(t, res)
+			}
+		})
+	}
+}
+
+// TestRotateMasterKeyRequiresSession tests that rotation stops before it locks
+// the crypto unit in the management service when there is no session to import with.
+func TestRotateMasterKeyRequiresSession(t *testing.T) {
+	var posts atomic.Int32
+	client := newMBKTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"hashed_MK":"ABC","rotation_count":0,"is_import_successful":true,"allow_import":true}`))
+	})
+	share := filepath.Join(t.TempDir(), "share.key")
+	require.NoError(t, os.WriteFile(share, []byte("x"), 0o600))
+	spec := &keyprotect_dedicated.MasterKeyPartsSpec{KeyShareFiles: []string{share + "#pw"}}
+
+	results, err := client.RotateMasterKeyOnCryptoUnits(context.Background(), []string{"cu-1"}, spec)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not connected to crypto unit cu-1")
+	assert.Empty(t, results)
+	assert.Zero(t, posts.Load(), "the preflight lock must not be taken without a session")
+}
+
+// TestSyncMasterKeyRecordValidation tests that record-sync rejects a bad request first
+func TestSyncMasterKeyRecordValidation(t *testing.T) {
+	client := &keyprotect_dedicated.KeyProtectCryptoUnitAPI{}
+
+	results, err := client.SyncMasterKeyRecordOnCryptoUnits(context.Background(), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "at least one crypto unit")
+	assert.Empty(t, results)
+}
+
+// TestImportMasterKeyValidation tests the checks done before the HSM is touched
+func TestImportMasterKeyValidation(t *testing.T) {
+	client := &keyprotect_dedicated.KeyProtectCryptoUnitAPI{}
+	ctx := context.Background()
+
+	err := client.ImportMasterKeyWithContext(ctx, "cu-1", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot be nil")
+
+	err = client.ImportMasterKeyWithContext(ctx, "cu-1", &keyprotect_dedicated.MasterKeyPartsSpec{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "KeyShareFiles is required")
+
+	err = client.ImportMasterKeyWithContext(ctx, "cu-1", &keyprotect_dedicated.MasterKeyPartsSpec{KeyShareFiles: []string{"a.key#pw"}, SlotNo: -1})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "SlotNo")
+}
+
+// TestImportMasterKeyRequiresSession tests that import fails cleanly without a session
+func TestImportMasterKeyRequiresSession(t *testing.T) {
+	client := newMBKTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+	})
+	share := filepath.Join(t.TempDir(), "share.key")
+	require.NoError(t, os.WriteFile(share, []byte("x"), 0o600))
+
+	for _, slot := range []int{0, 3, 9} {
+		err := client.ImportMasterKey("cu-1", &keyprotect_dedicated.MasterKeyPartsSpec{KeyShareFiles: []string{share + "#pw"}, SlotNo: slot})
+		require.Error(t, err, "slot %d", slot)
+		assert.Contains(t, err.Error(), "not connected to crypto unit cu-1", "slot %d", slot)
+	}
 }
 
 // TestZeroizeCryptoUnit tests the zeroization of crypto units
