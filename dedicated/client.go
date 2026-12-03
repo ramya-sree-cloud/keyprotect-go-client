@@ -1156,6 +1156,99 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) ImportMasterKeyToCryptoU
 	return allErrs
 }
 
+// RotateMasterKey is a convenience wrapper around RotateMasterKeyWithContext
+func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) RotateMasterKey(cryptoUnitID string, spec *MasterKeyPartsSpec) (*MBKRotationResult, error) {
+	return keyProtectCryptoUnitAPI.RotateMasterKeyWithContext(context.Background(), cryptoUnitID, spec)
+}
+
+// RotateMasterKeyWithContext is the context-aware version of RotateMasterKey.
+// It rotates the Master Key of a single crypto unit. See RotateMasterKeyOnCryptoUnits
+// for the rotation flow and its errors.
+// Parameters:
+//   - ctx: Context carrying values (auth tokens, headers) for the calls
+//   - cryptoUnitID: The ID of the crypto unit to rotate the Master Key of
+//   - spec: The new Master Key shares (KeyShareFiles), which must already exist
+//
+// Returns:
+//   - *MBKRotationResult: The new rotation count, backup slot and hash. Nil if nothing was rotated
+//   - error: Any error that occurred during the rotation
+//
+// Example:
+//
+//	result, err := client.RotateMasterKeyWithContext(ctx, cryptoUnitID, spec)
+//	if errors.Is(err, dedicated.ErrMBKRecordSyncRequired) {
+//	    _, err = client.SyncMasterKeyRecordWithContext(ctx, cryptoUnitID)
+//	}
+func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) RotateMasterKeyWithContext(ctx context.Context, cryptoUnitID string, spec *MasterKeyPartsSpec) (*MBKRotationResult, error) {
+	results, err := keyProtectCryptoUnitAPI.RotateMasterKeyOnCryptoUnits(ctx, []string{cryptoUnitID}, spec)
+	if len(results) == 0 {
+		return nil, err
+	}
+	return &results[0], err
+}
+
+// RotateMasterKeyOnCryptoUnits rotates the Master Key of the given crypto units,
+// following the 'master-key rotate' CLI flow. The key share files in spec must
+// already exist (see GenerateMasterKey), and the client must be connected to
+// every crypto unit with enough admins to satisfy the signature threshold.
+//
+// All units are read first. If their rotation counts differ, every unit is
+// rotated onto the highest count (sync mode). A single unit left locked by an
+// earlier attempt is diagnosed against the HSM instead of rotated again.
+//
+// Like the CLI, it stops at the first failing unit and returns the results of
+// the units already rotated. Use errors.Is with ErrMBKRotationIncomplete,
+// ErrMBKRecordSyncRequired and ErrMBKOutOfSync to pick the recovery step.
+// Parameters:
+//   - ctx: Context carrying values (auth tokens, headers) for the calls
+//   - cryptoUnitIDs: List of crypto unit IDs to rotate the Master Key of
+//   - spec: The new Master Key shares (KeyShareFiles), which must already exist
+//
+// Returns:
+//   - []MBKRotationResult: One result for each crypto unit rotated before any failure
+//   - error: Any error that occurred during the rotation
+//
+// Example:
+//
+//	spec := &MasterKeyPartsSpec{KeyShareFiles: []string{"key1.key#pass1", "key2.key#pass2"}}
+//	results, err := client.RotateMasterKeyOnCryptoUnits(ctx, []string{"cu-1", "cu-2"}, spec)
+//	for _, result := range results {
+//	    fmt.Printf("Rotated %s to rotation count %d\n", result.CryptoUnitID, result.RotationCount)
+//	}
+func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) RotateMasterKeyOnCryptoUnits(ctx context.Context, cryptoUnitIDs []string, spec *MasterKeyPartsSpec) ([]MBKRotationResult, error) {
+	// Detach from the caller's cancellation signal. This operation touches
+	// durable HSM state and must not be interrupted mid-flight; values
+	// (auth tokens, headers) are still inherited from the parent context.
+	ctx = detachContext(ctx)
+
+	// Validate required parameters
+	if len(cryptoUnitIDs) == 0 {
+		return nil, fmt.Errorf("at least one crypto unit ID is required")
+	}
+	keyspec, err := validateRotateSpec(spec)
+	if err != nil {
+		return nil, err
+	}
+
+	// Every unit needs a session before any of them is read or locked
+	for _, cryptoUnitID := range cryptoUnitIDs {
+		if _, err := keyProtectCryptoUnitAPI.getSessionID(cryptoUnitID); err != nil {
+			return nil, err
+		}
+	}
+
+	states := make(map[string]CryptoUnitMBKState, len(cryptoUnitIDs))
+	for _, cryptoUnitID := range cryptoUnitIDs {
+		state, err := keyProtectCryptoUnitAPI.GetMasterKeyStateWithContext(ctx, cryptoUnitID)
+		if err != nil {
+			return nil, err
+		}
+		states[cryptoUnitID] = *state
+	}
+
+	return rotateMasterKeyOnUnits(ctx, keyProtectCryptoUnitAPI, keyProtectCryptoUnitAPI.logger, cryptoUnitIDs, keyspec, states)
+}
+
 // InitializeCryptoUnits provisions every crypto unit belonging to instanceID
 // through the full 7-step initialization pipeline.
 //
@@ -2067,6 +2160,28 @@ func rotateMasterKey(ctx context.Context, ops mbkOps, logger core.Logger, cuID, 
 	}, nil
 }
 
+// rotateMasterKeyOnUnits plans the rotation from the states of all units and then
+// rotates them one by one. Like the CLI it stops at the first failing unit and
+// returns the results of the units already rotated.
+func rotateMasterKeyOnUnits(ctx context.Context, ops mbkOps, logger core.Logger, cuIDs []string, keyspec string, states map[string]CryptoUnitMBKState) ([]MBKRotationResult, error) {
+	plan := planRotation(cuIDs, states)
+	if plan.syncMode {
+		logger.Warn("crypto units are out of sync; rotating all of them onto rotation count %d", plan.leader.RotationCount)
+	}
+
+	results := make([]MBKRotationResult, 0, len(cuIDs))
+	for _, id := range cuIDs {
+		res, err := rotateMasterKey(ctx, ops, logger, id, keyspec, states[id], plan, len(cuIDs))
+		if err != nil {
+			return results, fmt.Errorf("rotate master key of crypto unit %s: %w", id, err)
+		}
+		logger.Info("master key rotated for crypto unit %s: rotation_count=%d, backup_slot=%d, hashed_mk=%s",
+			id, res.RotationCount, res.TargetBackupSlot, res.NewHashedMBK)
+		results = append(results, *res)
+	}
+	return results, nil
+}
+
 // syncMasterKeyRecord repairs or seeds the CMS record of one crypto unit from
 // the HSM, as the CLI 'master-key record-sync' does. cuCount is the number of
 // crypto units in the instance: the repair flow only applies to a single unit.
@@ -2182,70 +2297,6 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) GetMasterKeyStateWithCon
 		return nil, fmt.Errorf("failed to read master key state for crypto unit %s: %w", cryptoUnitID, err)
 	}
 	return &state, nil
-}
-
-// RotateMasterKey rotates the Master Key of one crypto unit. See RotateMasterKeyOnCryptoUnits.
-func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) RotateMasterKey(cryptoUnitID string, spec *MasterKeyPartsSpec) (*MBKRotationResult, error) {
-	return keyProtectCryptoUnitAPI.RotateMasterKeyWithContext(context.Background(), cryptoUnitID, spec)
-}
-
-// RotateMasterKeyWithContext rotates the Master Key of one crypto unit with context.
-func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) RotateMasterKeyWithContext(ctx context.Context, cryptoUnitID string, spec *MasterKeyPartsSpec) (*MBKRotationResult, error) {
-	results, err := keyProtectCryptoUnitAPI.RotateMasterKeyOnCryptoUnits(ctx, []string{cryptoUnitID}, spec)
-	if len(results) == 0 {
-		return nil, err
-	}
-	return &results[0], err
-}
-
-// RotateMasterKeyOnCryptoUnits rotates the Master Key of the given crypto units,
-// following the 'master-key rotate' CLI flow. The key share files in spec must
-// already exist (see GenerateMasterKey), and the client must be connected to
-// every crypto unit with enough admins to satisfy the signature threshold.
-//
-// All units are read first. If their rotation counts differ, every unit is
-// rotated onto the highest count (sync mode). A single unit left locked by an
-// earlier attempt is diagnosed against the HSM instead of rotated again.
-//
-// Like the CLI, it stops at the first failing unit and returns the results of
-// the units already rotated. Use errors.Is with ErrMBKRotationIncomplete,
-// ErrMBKRecordSyncRequired and ErrMBKOutOfSync to pick the recovery step.
-func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) RotateMasterKeyOnCryptoUnits(ctx context.Context, cryptoUnitIDs []string, spec *MasterKeyPartsSpec) ([]MBKRotationResult, error) {
-	// This touches durable HSM state and must not be interrupted mid-flight.
-	ctx = detachContext(ctx)
-
-	if len(cryptoUnitIDs) == 0 {
-		return nil, fmt.Errorf("at least one crypto unit ID is required")
-	}
-	keyspec, err := validateRotateSpec(spec)
-	if err != nil {
-		return nil, err
-	}
-
-	states := make(map[string]CryptoUnitMBKState, len(cryptoUnitIDs))
-	for _, id := range cryptoUnitIDs {
-		state, err := keyProtectCryptoUnitAPI.GetMasterKeyStateWithContext(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		states[id] = *state
-	}
-	plan := planRotation(cryptoUnitIDs, states)
-	if plan.syncMode {
-		keyProtectCryptoUnitAPI.logger.Warn("crypto units are out of sync; rotating all of them onto rotation count %d", plan.leader.RotationCount)
-	}
-
-	results := make([]MBKRotationResult, 0, len(cryptoUnitIDs))
-	for _, id := range cryptoUnitIDs {
-		res, err := rotateMasterKey(ctx, keyProtectCryptoUnitAPI, keyProtectCryptoUnitAPI.logger, id, keyspec, states[id], plan, len(cryptoUnitIDs))
-		if err != nil {
-			return results, fmt.Errorf("rotate master key of crypto unit %s: %w", id, err)
-		}
-		keyProtectCryptoUnitAPI.logger.Info("master key rotated for crypto unit %s: rotation_count=%d, backup_slot=%d, hashed_mk=%s",
-			id, res.RotationCount, res.TargetBackupSlot, res.NewHashedMBK)
-		results = append(results, *res)
-	}
-	return results, nil
 }
 
 // SyncMasterKeyRecord repairs or seeds the management service record of one
