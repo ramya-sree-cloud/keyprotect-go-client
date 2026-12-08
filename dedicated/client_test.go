@@ -1799,13 +1799,6 @@ func TestMasterKeyLifecycle(t *testing.T) {
 			assert.Equal(t, before[i].IsImportSuccessful, after.IsImportSuccessful, "crypto unit %s", id)
 		}
 	})
-
-	// TODO
-	// Check the other files changed previously and do if any update to that files is needed - they're needed, but check why they're needed from oneNote/Bob
-	// Only for rotate and record sync sdk is written. Recrypt is not written and smart card keyshare files is also not wirtten
-	// Test case to show after slot 12 goes to 9 - check how to do this
-	// See if we can add these tests in order. Add the ones which I need to zerioze again at the end
-
 }
 
 // TestCryptoUnitDetails tests retrieving detailed information from crypto units
