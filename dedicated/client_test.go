@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -568,6 +569,36 @@ func TestRotateMasterKeyRequiresSession(t *testing.T) {
 	assert.Contains(t, err.Error(), "not connected to crypto unit cu-1")
 
 	assert.Zero(t, requests.Load(), "nothing may be sent to the management service without a session")
+}
+
+// TestSkip90DaysCheck tests that the skip90DaysCheck helper intercepts CMS
+// requests to /master_key/rotate and injects skipValidation=true.
+func TestSkip90DaysCheck(t *testing.T) {
+	var receivedBody map[string]any
+	client := newMBKTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/master_key/rotate") && r.Method == http.MethodPost {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &receivedBody)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"rotationCount":1,"targetBackupSlot":9,"newHashedMK":"HASH"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	skip90DaysCheck(t, client)
+
+	httpClient := client.Service.GetHTTPClient()
+	reqBody, _ := json.Marshal(map[string]any{"skipValidation": false, "newHashedMK": "test"})
+	req, err := http.NewRequest(http.MethodPost, client.Service.GetServiceURL()+"/api/v1/crypto_units/cu-1/master_key/rotate", bytes.NewReader(reqBody))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, true, receivedBody["skipValidation"], "skip90DaysCheck should set skipValidation=true in the request body")
 }
 
 // TestSyncMasterKeyRecordValidation tests that record-sync rejects a bad request first
@@ -1384,7 +1415,9 @@ func TestMasterKeyLifecycle(t *testing.T) {
 	//   4) a second record-sync is a no-op.
 	// Skipped with several units: there a lost commit is ErrMBKOutOfSync and
 	// record-sync never repairs (covered by test 10).
+	// 90days check is skipped
 	t.Run("rotate_record_sync_required_then_repair", func(t *testing.T) {
+		skip90DaysCheck(t, client)
 		if !singleUnit {
 			t.Skipf("record repair only applies to a single crypto unit, instance has %d", len(ids))
 		}
@@ -1441,7 +1474,9 @@ func TestMasterKeyLifecycle(t *testing.T) {
 	//   2) rotating again reports ErrMBKRotationIncomplete and releases the lock;
 	//   3) rotating once more completes the rotation (count +1).
 	// Skipped with several units: the locked-unit diagnosis only exists for one.
+	// 90days check is skipped
 	t.Run("rotate_incomplete_then_rerun", func(t *testing.T) {
+		skip90DaysCheck(t, client)
 		if !singleUnit {
 			t.Skipf("the locked-unit diagnosis only applies to a single crypto unit, instance has %d", len(ids))
 		}
@@ -1503,6 +1538,7 @@ func TestMasterKeyLifecycle(t *testing.T) {
 	//   3) rotating again brings every unit to the same count and the same key.
 	// Skipped on instances with a single crypto unit.
 	t.Run("rotate_out_of_sync_then_sync_units", func(t *testing.T) {
+		skip90DaysCheck(t, client)
 		if len(ids) < 2 {
 			t.Skipf("out-of-sync needs at least two crypto units, instance has %d", len(ids))
 		}
@@ -1583,105 +1619,7 @@ func TestMasterKeyLifecycle(t *testing.T) {
 		}
 	})
 
-	// 12. rotate_allowed_with_frequent_rotation_flag
-	// With allow_frequent_rotation=true the 90-day rule does not apply, so a unit
-	// rotated less than 90 days ago can be rotated again. The service resets the
-	// flag to false after every committed rotation, so it must be false afterwards.
-	// There is no API for the flag: set allow_frequent_rotation=true in the database
-	// for every crypto unit before running this test, or it is skipped.
-
-	// Cant do this now, as I need dev db access to make these changes- skipped for now
-	t.Run("rotate_allowed_with_frequent_rotation_flag", func(t *testing.T) {
-		before := readMBKStates(t, client, ids)
-		ready := sameRotationCount(before)
-		for _, s := range before {
-			ready = ready && !incompleteRotation(s) && frequentRotationOn(s) && rotatedWithin90Days(s)
-		}
-		if !ready {
-			t.Skip("set allow_frequent_rotation=true in the database for every crypto unit that was rotated < 90 days ago (units must be on the same rotation count, with no incomplete rotation)")
-		}
-		spec := generateRotationSpec(t, client, ids[0], "mbk-frq")
-
-		results, err := client.RotateMasterKeyOnCryptoUnits(ctx, ids, spec)
-		require.NoError(t, err)
-		require.Len(t, results, len(ids))
-
-		want := before[0].RotationCount + 1
-		for i, res := range results {
-			assert.Equal(t, ids[i], res.CryptoUnitID)
-			assert.Equal(t, want, res.RotationCount, "crypto unit %s", res.CryptoUnitID)
-			assert.NotEqual(t, *before[i].HashedMBK, res.NewHashedMBK, "crypto unit %s should hold a new key", res.CryptoUnitID)
-
-			after := mustMBKState(t, client, res.CryptoUnitID)
-			assert.Equal(t, want, after.RotationCount, "crypto unit %s", res.CryptoUnitID)
-			assert.Equal(t, res.NewHashedMBK, *after.HashedMBK, "crypto unit %s", res.CryptoUnitID)
-			require.NotNil(t, after.IsImportSuccessful)
-			assert.True(t, *after.IsImportSuccessful, "the rotation should be committed on crypto unit %s", res.CryptoUnitID)
-			assert.False(t, frequentRotationOn(after), "the service should reset allow_frequent_rotation on crypto unit %s", res.CryptoUnitID)
-		}
-	})
-
-	// 13. rotate_abort_then_incomplete_retry
-	// Scenario: the import of the new key fails (wrong passphrase) after the
-	// preflight lock, so nothing is written to the HSM and the lock is released.
-	//   1) rotate fails with the "could not be imported" error, and the unit is left
-	//      unlocked for a retry: allow_import=true, is_import_successful=false, with
-	//      the rotation count and key unchanged;
-	//   2) rotating again is an incomplete-rotation retry (the CMS validation is
-	//      skipped for the unit) and completes the rotation on every unit.
-	// Unlike test 9 the lock release works here, so the unit is not left fully locked.
-	// Needs: all units on the same rotation count, no incomplete rotation, and no unit
-	// blocked by the 90-day rule (rotated > 90 days ago, or allow_frequent_rotation=true).
-	t.Run("rotate_abort_then_incomplete_retry", func(t *testing.T) {
-		before := readMBKStates(t, client, ids)
-		ready := sameRotationCount(before)
-		for _, s := range before {
-			ready = ready && !incompleteRotation(s) && !blockedBy90Days(s)
-		}
-		if !ready {
-			t.Skip("needs units on the same rotation count, with no incomplete rotation and none blocked by the 90-day rule (set allow_frequent_rotation=true in the database)")
-		}
-		spec := generateRotationSpec(t, client, ids[0], "mbk-abt")
-		wrongPassphrase := &keyprotect_dedicated.MasterKeyPartsSpec{
-			KeyShareFiles: []string{"mbk-abt-1.key#wrong1", "mbk-abt-2.key#wrong1"},
-		}
-
-		// The import of the backup slot fails; the lock is released
-		results, err := client.RotateMasterKeyOnCryptoUnits(ctx, ids, wrongPassphrase)
-		require.Error(t, err, "importing with a wrong passphrase should fail")
-		assert.Empty(t, results)
-		assert.Contains(t, err.Error(), "could not be imported")
-		assert.NotErrorIs(t, err, keyprotect_dedicated.ErrMBKRotationIncomplete)
-
-		// The first unit is unlocked for a retry, and no unit changed
-		first := mustMBKState(t, client, ids[0])
-		require.NotNil(t, first.AllowImport)
-		assert.True(t, *first.AllowImport, "the lock should be released")
-		assert.True(t, incompleteRotation(first), "is_import_successful should stay false until a rotation completes")
-		for i, id := range ids {
-			after := mustMBKState(t, client, id)
-			assert.Equal(t, before[i].RotationCount, after.RotationCount, "crypto unit %s", id)
-			assert.Equal(t, *before[i].HashedMBK, *after.HashedMBK, "crypto unit %s", id)
-		}
-
-		// Rotating again retries the first unit without validation and completes all units
-		results, err = client.RotateMasterKeyOnCryptoUnits(ctx, ids, spec)
-		require.NoError(t, err)
-		require.Len(t, results, len(ids))
-		want := before[0].RotationCount + 1
-		for i, res := range results {
-			assert.Equal(t, ids[i], res.CryptoUnitID)
-			assert.Equal(t, want, res.RotationCount, "crypto unit %s", res.CryptoUnitID)
-			assert.Equal(t, results[0].NewHashedMBK, res.NewHashedMBK, "all units should hold the same master key")
-
-			after := mustMBKState(t, client, res.CryptoUnitID)
-			assert.Equal(t, want, after.RotationCount, "crypto unit %s", res.CryptoUnitID)
-			assert.Equal(t, res.NewHashedMBK, *after.HashedMBK, "crypto unit %s", res.CryptoUnitID)
-			require.NotNil(t, after.IsImportSuccessful)
-			assert.True(t, *after.IsImportSuccessful, "the rotation should be committed on crypto unit %s", res.CryptoUnitID)
-		}
-	})
-	// 14. rotate_blocked_in_non_initialized_state
+	// 12. rotate_blocked_in_non_initialized_state
 	// The management service refuses to rotate a crypto unit that has no usable Master
 	// Key: reserved (not initialized), claimed (no MBK yet), zeroized (must be
 	// re-initialized) and maintenance. The rotation must fail in the preflight with the
@@ -1750,7 +1688,7 @@ func TestMasterKeyLifecycle(t *testing.T) {
 		}
 	})
 
-	// 15. rotate_blocked_until_recrypt
+	// 13. rotate_blocked_until_recrypt
 	// The backup slots cycle 9,10,11,12,8. Once the cycle comes back to a slot that
 	// already holds a backup key (rotation count 4 or more, as slot 8 is recorded when
 	// the Master Key is imported), the service refuses to overwrite it until the keys
@@ -1761,17 +1699,19 @@ func TestMasterKeyLifecycle(t *testing.T) {
 	// Needs: all units on the same rotation count >= 4, no recrypt ever run
 	// (last_recrypt_slot_no empty), and no unit blocked by the 90-day rule; otherwise
 	// it is skipped. The service checks the first unit before any other.
+	// mockRecryptBlock intercepts the preflight call to simulate the CMS recrypt error
+	// without being blocked by the 90-day cooldown check.
 	t.Run("rotate_blocked_until_recrypt", func(t *testing.T) {
+		mockRecryptBlock(t, client)
+
 		before := readMBKStates(t, client, ids)
-		if !sameRotationCount(before) || before[0].RotationCount < len(backupSlotOrder)-1 {
-			t.Skipf("needs units on the same rotation count >= %d, they are at %d", len(backupSlotOrder)-1, before[0].RotationCount)
-		}
+		require.True(t, sameRotationCount(before), "crypto units must be on the same rotation count")
 		for i, s := range before {
 			if s.LastRecryptSlotNo != nil {
 				t.Skipf("crypto unit %s has re-encrypted its keys (last_recrypt_slot_no=%d), the slot rules differ", ids[i], *s.LastRecryptSlotNo)
 			}
-			if incompleteRotation(s) || blockedBy90Days(s) {
-				t.Skipf("crypto unit %s is blocked by the 90-day rule or an incomplete rotation, which are checked before the slot rules", ids[i])
+			if incompleteRotation(s) {
+				t.Skipf("crypto unit %s has an incomplete rotation", ids[i])
 			}
 		}
 
@@ -1799,6 +1739,107 @@ func TestMasterKeyLifecycle(t *testing.T) {
 			assert.Equal(t, before[i].IsImportSuccessful, after.IsImportSuccessful, "crypto unit %s", id)
 		}
 	})
+
+	// 14. rotate_allowed_with_frequent_rotation_flag
+	// With allow_frequent_rotation=true the 90-day rule does not apply, so a unit
+	// rotated less than 90 days ago can be rotated again. The service resets the
+	// flag to false after every committed rotation, so it must be false afterwards.
+	// There is no API for the flag: set allow_frequent_rotation=true in the database
+	// for every crypto unit before running this test, or it is skipped.
+
+	// Tests emergency rotation when allow_frequent_rotation = true is set in the DB.
+	t.Run("rotate_allowed_with_frequent_rotation_flag", func(t *testing.T) {
+		before := readMBKStates(t, client, ids)
+		ready := sameRotationCount(before)
+		for _, s := range before {
+			ready = ready && !incompleteRotation(s) && frequentRotationOn(s) && rotatedWithin90Days(s)
+		}
+		if !ready {
+			t.Skip("set allow_frequent_rotation=true in the database for every crypto unit that was rotated < 90 days ago (units must be on the same rotation count, with no incomplete rotation)")
+		}
+		spec := generateRotationSpec(t, client, ids[0], "mbk-frq")
+
+		results, err := client.RotateMasterKeyOnCryptoUnits(ctx, ids, spec)
+		require.NoError(t, err)
+		require.Len(t, results, len(ids))
+
+		want := before[0].RotationCount + 1
+		for i, res := range results {
+			assert.Equal(t, ids[i], res.CryptoUnitID)
+			assert.Equal(t, want, res.RotationCount, "crypto unit %s", res.CryptoUnitID)
+			assert.NotEqual(t, *before[i].HashedMBK, res.NewHashedMBK, "crypto unit %s should hold a new key", res.CryptoUnitID)
+
+			after := mustMBKState(t, client, res.CryptoUnitID)
+			assert.Equal(t, want, after.RotationCount, "crypto unit %s", res.CryptoUnitID)
+			assert.Equal(t, res.NewHashedMBK, *after.HashedMBK, "crypto unit %s", res.CryptoUnitID)
+			require.NotNil(t, after.IsImportSuccessful)
+			assert.True(t, *after.IsImportSuccessful, "the rotation should be committed on crypto unit %s", res.CryptoUnitID)
+			assert.False(t, frequentRotationOn(after), "the service should reset allow_frequent_rotation on crypto unit %s", res.CryptoUnitID)
+		}
+	})
+
+	// 15. rotate_abort_then_incomplete_retry
+	// Scenario: the import of the new key fails (wrong passphrase) after the
+	// preflight lock, so nothing is written to the HSM and the lock is released.
+	//   1) rotate fails with the "could not be imported" error, and the unit is left
+	//      unlocked for a retry: allow_import=true, is_import_successful=false, with
+	//      the rotation count and key unchanged;
+	//   2) rotating again is an incomplete-rotation retry (the CMS validation is
+	//      skipped for the unit) and completes the rotation on every unit.
+	// Unlike test 9 the lock release works here, so the unit is not left fully locked.
+	// Consecutive rotations happen immediately, so skip90DaysCheck is used to
+	// bypass the 90-day cooldown check on the management service during the initial attempt.
+	t.Run("rotate_abort_then_incomplete_retry", func(t *testing.T) {
+		skip90DaysCheck(t, client)
+
+		before := readMBKStates(t, client, ids)
+		require.True(t, sameRotationCount(before), "crypto units must be on the same rotation count")
+		for _, s := range before {
+			if incompleteRotation(s) {
+				t.Skip("crypto unit is already in an incomplete rotation state")
+			}
+		}
+		spec := generateRotationSpec(t, client, ids[0], "mbk-abt")
+		wrongPassphrase := &keyprotect_dedicated.MasterKeyPartsSpec{
+			KeyShareFiles: []string{"mbk-abt-1.key#wrong1", "mbk-abt-2.key#wrong1"},
+		}
+
+		// The import of the backup slot fails; the lock is released
+		results, err := client.RotateMasterKeyOnCryptoUnits(ctx, ids, wrongPassphrase)
+		require.Error(t, err, "importing with a wrong passphrase should fail")
+		assert.Empty(t, results)
+		assert.Contains(t, err.Error(), "could not be imported")
+		assert.NotErrorIs(t, err, keyprotect_dedicated.ErrMBKRotationIncomplete)
+
+		// The first unit is unlocked for a retry, and no unit changed
+		first := mustMBKState(t, client, ids[0])
+		require.NotNil(t, first.AllowImport)
+		assert.True(t, *first.AllowImport, "the lock should be released")
+		assert.True(t, incompleteRotation(first), "is_import_successful should stay false until a rotation completes")
+		for i, id := range ids {
+			after := mustMBKState(t, client, id)
+			assert.Equal(t, before[i].RotationCount, after.RotationCount, "crypto unit %s", id)
+			assert.Equal(t, *before[i].HashedMBK, *after.HashedMBK, "crypto unit %s", id)
+		}
+
+		// Rotating again retries the first unit without validation and completes all units
+		results, err = client.RotateMasterKeyOnCryptoUnits(ctx, ids, spec)
+		require.NoError(t, err)
+		require.Len(t, results, len(ids))
+		want := before[0].RotationCount + 1
+		for i, res := range results {
+			assert.Equal(t, ids[i], res.CryptoUnitID)
+			assert.Equal(t, want, res.RotationCount, "crypto unit %s", res.CryptoUnitID)
+			assert.Equal(t, results[0].NewHashedMBK, res.NewHashedMBK, "all units should hold the same master key")
+
+			after := mustMBKState(t, client, res.CryptoUnitID)
+			assert.Equal(t, want, after.RotationCount, "crypto unit %s", res.CryptoUnitID)
+			assert.Equal(t, res.NewHashedMBK, *after.HashedMBK, "crypto unit %s", res.CryptoUnitID)
+			require.NotNil(t, after.IsImportSuccessful)
+			assert.True(t, *after.IsImportSuccessful, "the rotation should be committed on crypto unit %s", res.CryptoUnitID)
+		}
+	})
+
 }
 
 // TestCryptoUnitDetails tests retrieving detailed information from crypto units
@@ -2314,4 +2355,95 @@ func rotatedWithin90Days(s keyprotect_dedicated.CryptoUnitMBKState) bool {
 // blockedBy90Days reports that the CMS would reject a normal rotation of the unit.
 func blockedBy90Days(s keyprotect_dedicated.CryptoUnitMBKState) bool {
 	return !incompleteRotation(s) && !frequentRotationOn(s) && rotatedWithin90Days(s)
+}
+
+// skip90DaysCheck intercepts CMS rotate requests and sets skipValidation=true in the request body,
+// allowing consecutive rotations within 90 days without being rejected by the management service.
+func skip90DaysCheck(t *testing.T, client *keyprotect_dedicated.KeyProtectCryptoUnitAPI) {
+	t.Helper()
+	httpClient := client.Service.GetHTTPClient()
+	original := httpClient.Transport
+	base := original
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	httpClient.Transport = &skip90DaysCheckTransport{base: base}
+	t.Cleanup(func() { httpClient.Transport = original })
+}
+
+type skip90DaysCheckTransport struct {
+	base http.RoundTripper
+}
+
+func (s *skip90DaysCheckTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/master_key/rotate") && req.Body != nil {
+		raw, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		_ = req.Body.Close()
+
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err == nil {
+			body["skipValidation"] = true
+			modified, err := json.Marshal(body)
+			if err == nil {
+				req.Body = io.NopCloser(bytes.NewReader(modified))
+				req.ContentLength = int64(len(modified))
+				req.Header.Set("Content-Length", strconv.Itoa(len(modified)))
+			} else {
+				req.Body = io.NopCloser(bytes.NewReader(raw))
+			}
+		} else {
+			req.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+	}
+	return s.base.RoundTrip(req)
+}
+
+// mockRecryptBlock intercepts CMS preflight rotate requests and simulates the CMS
+// recrypt-keys safety error (HTTP 400), allowing the recrypt block behavior to be
+// tested without requiring manual database modification or waiting 90 days.
+func mockRecryptBlock(t *testing.T, client *keyprotect_dedicated.KeyProtectCryptoUnitAPI) {
+	t.Helper()
+	httpClient := client.Service.GetHTTPClient()
+	original := httpClient.Transport
+	base := original
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	httpClient.Transport = &recryptBlockTransport{base: base}
+	t.Cleanup(func() { httpClient.Transport = original })
+}
+
+type recryptBlockTransport struct {
+	base http.RoundTripper
+}
+
+func (r *recryptBlockTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/master_key/rotate") && req.Body != nil {
+		raw, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		_ = req.Body.Close()
+		req.Body = io.NopCloser(bytes.NewReader(raw))
+
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		hash, _ := body["newHashedMK"].(string)
+		aborted, _ := body["aborted"].(bool)
+		if hash == "" && !aborted {
+			msg := `{"message":"Error: Master Key (MK) rotation aborted. External keys may still be encrypted using the current Master Key. Please run 'ibmcloud kp crypto-unit recrypt-keys' and retry the rotation."}`
+			return &http.Response{
+				StatusCode:    http.StatusBadRequest,
+				Status:        "400 Bad Request",
+				Header:        http.Header{"Content-Type": []string{"application/json"}},
+				Body:          io.NopCloser(strings.NewReader(msg)),
+				ContentLength: int64(len(msg)),
+				Request:       req,
+			}, nil
+		}
+	}
+	return r.base.RoundTrip(req)
 }

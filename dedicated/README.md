@@ -257,10 +257,27 @@ Any other `SlotNo` imports into that single slot only and does not seed.
 
 Rotation follows the `master-key rotate` CLI command: the new key shares must already exist
 (`GenerateMasterKey`), and the client must be connected to every crypto unit with enough admins to satisfy the
-signature threshold. The flow is a preflight check with the management service, an import into the next backup slot
-(cycling through 9, 10, 11, 12, 8), an import into slot 3, a read back and verification, and a commit. If the
-rotation counts of the units differ, all units are rotated onto the highest count. Like the CLI, rotation stops at
-the first failing unit and returns the results of the units rotated before it.
+signature threshold.
+
+##### Rotation Flow & Backup Slot Cycle
+
+1. **Initial Import (`rotation_count = 0`)**: Active key is imported into Slot 3 and initial backup key into Slot 8.
+2. **Backup Slot Cycle**: Subsequent rotations cycle through 5 backup slots in fixed order: `9 -> 10 -> 11 -> 12 -> 8` (indexed by `rotation_count % 5`):
+   - **Rotation 1** (`count: 0 -> 1`): Targets backup **Slot 9**
+   - **Rotation 2** (`count: 1 -> 2`): Targets backup **Slot 10**
+   - **Rotation 3** (`count: 2 -> 3`): Targets backup **Slot 11**
+   - **Rotation 4** (`count: 3 -> 4`): Targets backup **Slot 12**
+   - **Rotation 5** (`count: 4 -> 5`): Wraps back to overwrite backup **Slot 8**
+   - **Rotation 6+**: Wraps back to **Slot 9** and continues the cycle.
+3. **Execution Steps**:
+   - **Step 0 (CMS Preflight)**: Validates state and sets preflight lock (`allow_import=false`, `is_import_successful=false`).
+   - **Step 1 (HSM Import)**: Imports new key shares into target backup slot.
+   - **Step 2 (HSM Promotion)**: Promotes target backup slot into active Slot 3.
+   - **Step 3 (Verification & Commit)**: Reads active key hash from HSM and atomically commits new rotation record to CMS (`is_import_successful=true`, `allow_import=false`).
+4. **Policy Enforcement & Safety**:
+   - **90-Day Cooldown**: CMS enforces a minimum 90-day cooldown between rotations unless `allow_frequent_rotation` is enabled in the database, or units are in sync/recovery mode.
+   - **Recrypt Safety**: Before overwriting an existing backup slot, external keys encrypted with old master keys must be re-encrypted (`ibmcloud kp crypto-unit recrypt-keys`).
+   - **Multi-Unit Auto-Sync**: If crypto units have differing rotation counts, the rotation operates in sync mode and brings lagging units up to the leader's count.
 
 ```go
 spec := &dedicated.MasterKeyPartsSpec{KeyShareFiles: []string{"mk-share1.key#pass1", "mk-share2.key#pass2"}}

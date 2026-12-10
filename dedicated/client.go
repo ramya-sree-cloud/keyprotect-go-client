@@ -2075,16 +2075,16 @@ func rotateMasterKey(ctx context.Context, ops mbkOps, logger core.Logger, cuID, 
 	}
 	skipValidation := plan.syncMode || incompleteRetry
 
-	// Read before the preflight lock, so a failure here cannot leave the unit locked.
-	adminCount, err := ops.authenticatedAdmins(cuID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to retrieve authenticated admin count: %w", err)
-	}
-
 	// Step 0: preflight. CMS validates the import gate and locks the unit
 	// (is_import_successful=FALSE, allow_import=FALSE) before any HSM write.
 	if _, err := ops.rotateRecord(ctx, cuID, rotateMBKRequest{SkipValidation: skipValidation, BaseRotationCount: base}); err != nil {
 		return nil, err
+	}
+
+	adminCount, err := ops.authenticatedAdmins(cuID)
+	if err != nil {
+		abortRotation(ctx, ops, logger, cuID)
+		return nil, fmt.Errorf("failed to retrieve authenticated admin count: %w", err)
 	}
 
 	// Step 1: import the new key into the target backup slot. Nothing has been
