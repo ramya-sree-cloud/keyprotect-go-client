@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -234,6 +235,9 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) GetLogger() core.Logger 
 // Multiple crypto units can be connected simultaneously. Each connection is tracked by cryptoUnitID.
 func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) CreateCryptoUnitSession(loginSpec *LoginSpec) error {
 	keyPath, passphrase := splitKeyFileSpec(loginSpec.KeyFile)
+	if err := checkKeyFileExists(keyPath); err != nil {
+		return err
+	}
 	auths := []sessionAuth{
 		{
 			User:       loginSpec.Username,
@@ -243,9 +247,11 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) CreateCryptoUnitSession(
 	}
 	for _, extra := range loginSpec.AdditionalAuths {
 		extraPath, extraPassphrase := splitKeyFileSpec(extra.KeyFile)
+		if err := checkKeyFileExists(extraPath); err != nil {
+			return err
+		}
 		auths = append(auths, sessionAuth{User: extra.Username, Keyfile: extraPath, Passphrase: extraPassphrase})
 	}
-	// TODO: validate that the auth file exists
 	_, err := keyProtectCryptoUnitAPI.connectCryptoUnit(auths, loginSpec.CryptoUnitID, loginSpec.Port)
 	return err
 }
@@ -293,6 +299,9 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) connectCryptoUnit(auths 
 	if err != nil {
 		clsSession()
 		return 0, err
+	}
+	for _, a := range auths {
+		session.authUsers = append(session.authUsers, a.User)
 	}
 	if err := keyProtectCryptoUnitAPI.sessions.add(session); err != nil {
 		// if there was an error adding to the session pool
@@ -380,10 +389,13 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) ListCryptoUnitsWithConte
 		return
 	}
 
-	var rawResponse *string
-	response, err = keyProtectCryptoUnitAPI.Service.Request(request, &rawResponse)
+	// The endpoint returns a JSON array. Ask the SDK for the raw body stream
+	// (regardless of Content-Type) and decode it ourselves; decoding into a
+	// *string fails with "cannot unmarshal array into Go value of type string".
+	var rawBody io.ReadCloser
+	response, err = keyProtectCryptoUnitAPI.Service.Request(request, &rawBody)
 	if err != nil {
-		logger.Error("%#v", rawResponse)
+		logger.Error("%#v", rawBody)
 		err = core.SDKErrorf(
 			err,
 			"",
@@ -392,37 +404,31 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) ListCryptoUnitsWithConte
 		)
 		return
 	}
-
-	// The Result field can be a string, *string, or already parsed data
-	var cryptoUnitArray []CryptoUnit
-	var jsonStr string
-	// Handle different types of Result
-	switch v := response.Result.(type) {
-	case string:
-		jsonStr = v
-
-	case *string:
-		if v != nil {
-			jsonStr = *v
-		} else {
-			err = core.SDKErrorf(nil, "response.Result is nil", "nil-result-error", common.GetComponentInfo())
-			return
-		}
-	default:
-		// Result is some other type - marshal it
-		resultBytes, marshalErr := json.Marshal(response.Result)
-		if marshalErr != nil {
-			err = core.SDKErrorf(marshalErr, "error unmarshalling result", "marshal-result-error", common.GetComponentInfo())
-			return
-		}
-		jsonStr = string(resultBytes)
+	if rawBody == nil {
+		err = core.SDKErrorf(nil, "response body is nil", "nil-result-error", common.GetComponentInfo())
+		return
 	}
+	defer rawBody.Close()
 
-	// Now unmarshal the JSON string into the array
-	err = json.Unmarshal([]byte(jsonStr), &cryptoUnitArray)
+	var cryptoUnitArray []CryptoUnit
+	err = json.NewDecoder(rawBody).Decode(&cryptoUnitArray)
 	if err != nil {
 		err = core.SDKErrorf(err, "encounter problem with listing cryptounits", "unmarshal-error", common.GetComponentInfo())
 		return
+	}
+
+	for i := range cryptoUnitArray {
+		cu := &cryptoUnitArray[i]
+		if cu.State != CryptoUnitStateAvailable && cu.State != CryptoUnitStateReserved {
+			if cu.SignatureThreshold == nil {
+				defaultThreshold := MinThreshold
+				cu.SignatureThreshold = &defaultThreshold
+			}
+			if cu.RevocationThreshold == nil {
+				defaultThreshold := MinThreshold
+				cu.RevocationThreshold = &defaultThreshold
+			}
+		}
 	}
 
 	// Wrap the array in the CryptoUnits struct
@@ -480,6 +486,8 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) ClaimCryptoUnitWithConte
 	}
 	builder.AddHeader("Crypto-Unit-ID", cryptoUnitID)
 	builder.AddHeader("Content-Type", "application/json")
+	// Same as the CLI: CMS sets the default thresholds (1/1) on claim.
+	builder.AddHeader("Threshold-Enabled", "true")
 
 	// Set request body
 	_, err = builder.SetBodyContentJSON(claimBody)
@@ -741,6 +749,7 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) AddUser(cryptoUnitID str
 // AddUserWithContext adds a new user to a specific crypto unit with context
 func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) AddUserWithContext(ctx context.Context, cryptoUnitID string, req *AddUserRequest) error {
 	sdkHeaders := createHeadersfromContext(ctx, "add-user", keyProtectCryptoUnitAPI.instanceID)
+	sdkHeaders["Crypto-Unit-ID"] = cryptoUnitID
 	if req == nil {
 		return fmt.Errorf("request cannot be nil")
 	}
@@ -752,6 +761,13 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) AddUserWithContext(ctx c
 	if err != nil {
 		return err
 	}
+
+	// CMS enforces the signature threshold from the authenticated admin count.
+	authenticatedAdmins, _, err := keyProtectCryptoUnitAPI.adminCounts(cryptoUnitID)
+	if err != nil {
+		return err
+	}
+	sdkHeaders["Authenticated-Admin-Count"] = strconv.Itoa(authenticatedAdmins)
 
 	// Call the bridge function
 	err = callAddUser(
@@ -859,8 +875,34 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) DeleteUserWithContext(ct
 	if err != nil {
 		return err
 	}
+	sess, ok := keyProtectCryptoUnitAPI.sessions.get(cryptoUnitID)
+	if !ok {
+		return fmt.Errorf("not connected to crypto unit %s: call ConnectCryptoUnit first", cryptoUnitID)
+	}
+	sdkHeaders := createHeadersfromContext(ctx, "delete-user", keyProtectCryptoUnitAPI.instanceID)
+	sdkHeaders["Crypto-Unit-ID"] = cryptoUnitID
 
-	err = callDeleteUser(sessionID, username)
+	// The native DeleteUserC export cannot send the Admin-Count headers that CMS
+	// uses to enforce the revocation threshold, so apply the same rules here.
+	thresholds, err := keyProtectCryptoUnitAPI.GetThresholdWithContext(ctx, cryptoUnitID)
+	if err != nil {
+		return fmt.Errorf("failed to get thresholds for crypto unit %s: %w", cryptoUnitID, err)
+	}
+	users, err := keyProtectCryptoUnitAPI.ListUsers(cryptoUnitID)
+	if err != nil {
+		return err
+	}
+	if err := validateDeleteQuorum(users, sess.authUsers, username, thresholds[0].SignatureThreshold, thresholds[0].RevocationThreshold); err != nil {
+		return fmt.Errorf("failed to delete user from crypto unit %s: %w", cryptoUnitID, err)
+	}
+
+	// CMS enforces the revocation threshold from the admin counts, like the CLI.
+	authenticatedAdmins, totalAdmins := countAdmins(users, sess.authUsers)
+	sdkHeaders["Username"] = username
+	sdkHeaders["Admin-Count"] = strconv.Itoa(totalAdmins)
+	sdkHeaders["Authenticated-Admin-Count"] = strconv.Itoa(authenticatedAdmins)
+
+	err = callDeleteUser(sessionID, username, sdkHeaders)
 	if err != nil {
 		return fmt.Errorf("failed to delete user from crypto unit %s: %w", cryptoUnitID, err)
 	}
@@ -1033,7 +1075,7 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) ImportMasterKey(cryptoUn
 // Parameters:
 //   - ctx: Context for controlling timeouts and cancellation
 //   - cryptoUnitID: The ID of the crypto unit to import the Master Key to
-//   - request: ImportMaster KeyRequest containing the key specifications and slot number
+//   - request: ImportMaster KeyRequest containing the key specifications
 //
 // Returns:
 //   - string: Response data from the import operation
@@ -1059,21 +1101,19 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) ImportMasterKeyWithConte
 	if len(request.KeyShareFiles) == 0 {
 		return fmt.Errorf("KeyShareFiles is required and cannot be empty")
 	}
-	if request.SlotNo < 0 {
-		return fmt.Errorf("SlotNo must be non-negative")
-	}
-
-	// Default SlotNo to 3 if not set
-	slotNo := request.SlotNo
-	if slotNo == 0 {
-		slotNo = 3
-	}
 
 	sessionID, err := keyProtectCryptoUnitAPI.getSessionID(cryptoUnitID)
 	if err != nil {
 		return err
 	}
 	sdkHeaders := createHeadersfromContext(ctx, "import-master-key", keyProtectCryptoUnitAPI.instanceID)
+	sdkHeaders["Crypto-Unit-ID"] = cryptoUnitID
+	// CMS enforces the signature threshold from the authenticated admin count.
+	authenticatedAdmins, _, err := keyProtectCryptoUnitAPI.adminCounts(cryptoUnitID)
+	if err != nil {
+		return err
+	}
+	sdkHeaders["Authenticated-Admin-Count"] = strconv.Itoa(authenticatedAdmins)
 	logger.Debug("sdkHeaders for ImportMasterKey = ")
 	for key, val := range sdkHeaders {
 		logger.Debug("    %s: %s", key, val)
@@ -1091,15 +1131,30 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) ImportMasterKeyWithConte
 			}
 		}
 	}
-	// Pass the comma-separated string to the C func
-	err = callImportMasterKey(
-		sessionID,
-		keyspec, // Pass as comma-separated: "file1.key#pwd1,file2.key#pwd2,file3.key#pwd3"
-		slotNo,
-		sdkHeaders,
-	)
-	if err != nil {
-		return wrapError(err, fmt.Sprintf("failed to import Master Key for crypto unit %s", cryptoUnitID))
+	// The key is imported to the backup slot first and then to the main slot
+	// (matching the CLI behaviour).
+	slots := []int{backupMasterKeySlot, mainMasterKeySlot}
+
+	// Headers common to every slot import are copied once; only MBK-Slot varies.
+	slotHeaders := make(map[string]string, len(sdkHeaders)+1)
+	for k, v := range sdkHeaders {
+		slotHeaders[k] = v
+	}
+
+	for _, slot := range slots {
+		// The service requires the MBK-Slot header to match the slot being written.
+		slotHeaders["MBK-Slot"] = strconv.Itoa(slot)
+
+		// Pass the comma-separated string to the C func
+		err = callImportMasterKey(
+			sessionID,
+			keyspec, // Pass as comma-separated: "file1.key#pwd1,file2.key#pwd2,file3.key#pwd3"
+			slot,
+			slotHeaders,
+		)
+		if err != nil {
+			return wrapError(err, fmt.Sprintf("failed to import Master Key into slot %d for crypto unit %s", slot, cryptoUnitID))
+		}
 	}
 
 	return nil
@@ -1121,7 +1176,6 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) ImportMasterKeyWithConte
 //	cryptoUnitIDs := []string{"cu-1", "cu-2", "cu-3"}
 //	request := &ImportMaster KeyRequest{
 //	    KeyShareFiles: []string{"key1.key#pass1", "key2.key#pass2"},
-//	    SlotNo: 3,
 //	}
 //	results := client.ImportMasterKeyToCryptoUnits(cryptoUnitIDs, request)
 //	for _, result := range results {
@@ -1193,9 +1247,13 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) InitializeCryptoUnits(
 		return fmt.Errorf("master key parts spec cannot be nil")
 	}
 
-	// Validate the optional admins/threshold up front so a bad configuration
-	// fails before any crypto unit is claimed.
-	if thresholdReq != nil {
+	// Default threshold to 1/1 if not provided so crypto units are explicitly configured.
+	if thresholdReq == nil {
+		thresholdReq = &ThresholdRequest{
+			SignatureThreshold:  MinThreshold,
+			RevocationThreshold: MinThreshold,
+		}
+	} else {
 		if err := validateThreshold(thresholdReq.SignatureThreshold, thresholdReq.RevocationThreshold); err != nil {
 			return fmt.Errorf("invalid threshold configuration: %w", err)
 		}
@@ -1310,8 +1368,8 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) InitializeCryptoUnits(
 	// ── Step 4c: Set the signature/revocation threshold (optional) ────────────
 	// Runs once the additional admins exist and before the KMS user is added,
 	// because the threshold can only be configured in the 'claimed' state.
-	// Skipped when both values are 1 (the HSM default).
-	if thresholdNeedsSetting(thresholdReq) && startStep <= StepAddKMSUser {
+	// Skipped when no threshold request is given.
+	if thresholdReq != nil && startStep <= StepAddKMSUser {
 		var restarted []CryptoUnit
 		for _, cu := range cryptoUnits.CryptoUnits {
 			if !canSetThreshold(cu.State) {
@@ -1321,7 +1379,8 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) InitializeCryptoUnits(
 			// A previous run may have applied the threshold already (the unit
 			// can then no longer be configured). Skip setting it, but still
 			// reconnect below so the session uses the quorum signers.
-			if current, err := thresholdsFromUnits([]CryptoUnit{cu}, cu.ID); err == nil && thresholdMatches(current[0], thresholdReq) {
+			if cu.SignatureThreshold != nil && *cu.SignatureThreshold == thresholdReq.SignatureThreshold &&
+				cu.RevocationThreshold != nil && *cu.RevocationThreshold == thresholdReq.RevocationThreshold {
 				logger.Info("step 4c – threshold already set for crypto unit %s (signature=%d, revocation=%d)",
 					cu.ID, thresholdReq.SignatureThreshold, thresholdReq.RevocationThreshold)
 				restarted = append(restarted, cu)
@@ -1455,6 +1514,8 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) ZeroizeCryptoUnitWithCon
 	for headerName, headerValue := range sdkHeaders {
 		builder.AddHeader(headerName, headerValue)
 	}
+	// Same as the CLI: CMS resets the thresholds on zeroize.
+	builder.AddHeader("Threshold-Enabled", "true")
 
 	request, err := builder.Build()
 	if err != nil {
@@ -1462,11 +1523,15 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) ZeroizeCryptoUnitWithCon
 		return err
 	}
 
-	var rawResponse *string
-	response, err := keyProtectCryptoUnitAPI.Service.Request(request, &rawResponse)
+	// Request the raw body stream; decoding a JSON body into *string fails.
+	var rawBody io.ReadCloser
+	response, err := keyProtectCryptoUnitAPI.Service.Request(request, &rawBody)
 	if err != nil {
 		err = core.SDKErrorf(err, "", "request-error", common.GetComponentInfo())
 		return err
+	}
+	if rawBody != nil {
+		defer rawBody.Close()
 	}
 	if response.StatusCode < 200 && response.StatusCode > 299 {
 		return core.SDKErrorf(err, "", "request-error", common.GetComponentInfo())
@@ -1607,19 +1672,19 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) getThresholdConfigWithCo
 		return nil, core.SDKErrorf(err, "", "build-error", common.GetComponentInfo())
 	}
 
-	var rawResponse *string
-	response, err := keyProtectCryptoUnitAPI.Service.Request(request, &rawResponse)
+	// Request the raw body stream; decoding a JSON object into *string fails.
+	var rawBody io.ReadCloser
+	_, err = keyProtectCryptoUnitAPI.Service.Request(request, &rawBody)
 	if err != nil {
 		return nil, core.SDKErrorf(err, "", "request-error", common.GetComponentInfo())
 	}
-
-	jsonBytesPtr, ok := response.Result.(*string)
-	if !ok {
-		return nil, fmt.Errorf("unexpected response type: %T", response.Result)
+	if rawBody == nil {
+		return nil, fmt.Errorf("empty response body for threshold config")
 	}
+	defer rawBody.Close()
 
 	var thresholdConfig ThresholdConfigResponse
-	if err := json.Unmarshal([]byte(*jsonBytesPtr), &thresholdConfig); err != nil {
+	if err := json.NewDecoder(rawBody).Decode(&thresholdConfig); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal threshold config: %w", err)
 	}
 
@@ -1646,20 +1711,20 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) getCryptoUserMetadataWit
 		return nil, core.SDKErrorf(err, "", "build-error", common.GetComponentInfo())
 	}
 
-	var rawResponse *string
-	response, err := keyProtectCryptoUnitAPI.Service.Request(request, &rawResponse)
+	// Request the raw body stream; decoding a JSON object into *string fails.
+	var rawBody io.ReadCloser
+	_, err = keyProtectCryptoUnitAPI.Service.Request(request, &rawBody)
 	if err != nil {
 		return nil, core.SDKErrorf(err, "", "request-error", common.GetComponentInfo())
 	}
-
-	jsonBytesPtr, ok := response.Result.(*string)
-	if !ok {
-		return nil, fmt.Errorf("unexpected response type: %T", response.Result)
+	if rawBody == nil {
+		return nil, fmt.Errorf("empty response body for crypto user metadata")
 	}
+	defer rawBody.Close()
+
 	// Parse the response
 	var metadata CryptoUserMetadata
-
-	err = json.Unmarshal([]byte(*jsonBytesPtr), &metadata)
+	err = json.NewDecoder(rawBody).Decode(&metadata)
 	if err != nil {
 		return nil, fmt.Errorf("failed to unmarshal crypto user metadata: %w", err)
 	}

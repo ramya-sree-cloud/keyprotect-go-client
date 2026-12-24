@@ -17,7 +17,7 @@ func TestValidateAdditionalAdmins(t *testing.T) {
 		require.NoError(t, err)
 		return a
 	}
-	initial, err := NewSignatureKeyRequest("kp-admin.key", "", "ADMIN", false)
+	initial, err := NewSignatureKeyRequest("kp-admin.key", "", "ADMIN", false, false)
 	require.NoError(t, err)
 	initial.QuorumSigner = true
 	threshold, err := NewThresholdRequest(2, 3)
@@ -124,16 +124,6 @@ func TestUserExists(t *testing.T) {
 	assert.False(t, userExists(nil, "ADMIN"))
 }
 
-// TestThresholdNeedsSetting tests that the default 1/1 threshold (and a nil
-// request) is skipped, and anything above 1 is applied.
-func TestThresholdNeedsSetting(t *testing.T) {
-	assert.False(t, thresholdNeedsSetting(nil))
-	assert.False(t, thresholdNeedsSetting(&ThresholdRequest{SignatureThreshold: 1, RevocationThreshold: 1}))
-	assert.True(t, thresholdNeedsSetting(&ThresholdRequest{SignatureThreshold: 2, RevocationThreshold: 2}))
-	assert.True(t, thresholdNeedsSetting(&ThresholdRequest{SignatureThreshold: 2, RevocationThreshold: 1}))
-	assert.True(t, thresholdNeedsSetting(&ThresholdRequest{SignatureThreshold: 1, RevocationThreshold: 3}))
-}
-
 // TestCanSetThreshold tests that only units not yet past 'claimed' are eligible.
 func TestCanSetThreshold(t *testing.T) {
 	for _, s := range []CryptoUnitState{CryptoUnitStateAvailable, CryptoUnitStateReserved, CryptoUnitStateClaimed} {
@@ -152,21 +142,26 @@ func TestThresholdsFromUnits(t *testing.T) {
 		{ID: "cu-1", State: CryptoUnitStateKMSInitialized, SignatureThreshold: intPtr(2), RevocationThreshold: intPtr(3)},
 		{ID: "cu-2", State: CryptoUnitStateClaimed},
 		{ID: "cu-3", State: CryptoUnitStateClaimed, SignatureThreshold: intPtr(0), RevocationThreshold: intPtr(-1)},
+		{ID: "cu-4", State: CryptoUnitStateReserved},
 	}
 
 	t.Run("all units", func(t *testing.T) {
 		got, err := thresholdsFromUnits(units, "")
 		require.NoError(t, err)
-		require.Len(t, got, 3)
+		require.Len(t, got, 4)
 
 		assert.Equal(t, CryptoUnitThreshold{CryptoUnitID: "cu-1", State: CryptoUnitStateKMSInitialized, SignatureThreshold: 2, RevocationThreshold: 3}, got[0])
 		assert.True(t, got[0].Configured())
 
-		// Missing and non-positive values are reported as not configured (0).
-		assert.Equal(t, CryptoUnitThreshold{CryptoUnitID: "cu-2", State: CryptoUnitStateClaimed}, got[1])
-		assert.False(t, got[1].Configured())
-		assert.Equal(t, CryptoUnitThreshold{CryptoUnitID: "cu-3", State: CryptoUnitStateClaimed}, got[2])
-		assert.False(t, got[2].Configured())
+		// Missing and non-positive values default to 1 once the unit is claimed.
+		assert.Equal(t, CryptoUnitThreshold{CryptoUnitID: "cu-2", State: CryptoUnitStateClaimed, SignatureThreshold: 1, RevocationThreshold: 1}, got[1])
+		assert.True(t, got[1].Configured())
+		assert.Equal(t, CryptoUnitThreshold{CryptoUnitID: "cu-3", State: CryptoUnitStateClaimed, SignatureThreshold: 1, RevocationThreshold: 1}, got[2])
+		assert.True(t, got[2].Configured())
+
+		// A unit that is not yet claimed has no threshold configured (0).
+		assert.Equal(t, CryptoUnitThreshold{CryptoUnitID: "cu-4", State: CryptoUnitStateReserved}, got[3])
+		assert.False(t, got[3].Configured())
 	})
 
 	t.Run("single unit", func(t *testing.T) {
@@ -263,6 +258,45 @@ func TestQuorumSessionAuths(t *testing.T) {
 	}, quorumSessionAuths(initial, admins, 2))
 
 	assert.Empty(t, quorumSessionAuths(nil, nil, 2))
+}
+
+func TestCountAdmins(t *testing.T) {
+	users := []UserInfo{
+		{Username: "ADMIN", Permissions: AdminPermission},
+		{Username: "admin2", Permissions: AdminPermission},
+		{Username: "kms-user", Permissions: 0x2},
+	}
+	authed, total := countAdmins(users, []string{"ADMIN", "kms-user"})
+	assert.Equal(t, 1, authed) // non-admin users are not counted
+	assert.Equal(t, 2, total)
+
+	authed, total = countAdmins(users, []string{"ADMIN", "admin2"})
+	assert.Equal(t, 2, authed)
+	assert.Equal(t, 2, total)
+}
+
+func TestValidateDeleteQuorum(t *testing.T) {
+	users := []UserInfo{
+		{Username: "ADMIN", Permissions: AdminPermission},
+		{Username: "admin2", Permissions: AdminPermission},
+		{Username: "kms-user", Permissions: 0x2},
+	}
+
+	// Threshold 2 with a single authenticated admin is rejected.
+	err := validateDeleteQuorum(users, []string{"ADMIN"}, "kms-user", 2, 2)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "revocation-threshold requires 2, got 1")
+
+	// Both admins authenticated: deleting a non-admin is allowed.
+	assert.NoError(t, validateDeleteQuorum(users, []string{"ADMIN", "admin2"}, "kms-user", 2, 2))
+
+	// Deleting an admin would leave fewer admins than the threshold.
+	err = validateDeleteQuorum(users, []string{"ADMIN", "admin2"}, "admin2", 2, 2)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "remaining count (1) < required threshold (2)")
+
+	// Unconfigured revocation threshold is not enforced.
+	assert.NoError(t, validateDeleteQuorum(users, nil, "admin2", 0, 0))
 }
 
 func TestRetryWithBackoff(t *testing.T) {

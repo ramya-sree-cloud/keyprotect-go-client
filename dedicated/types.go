@@ -106,17 +106,18 @@ func (r *SignatureKeyRequest) keyFileSpec() string {
 	return r.FilePath + "#" + r.Passphrase
 }
 
-func NewSignatureKeyRequest(filepath, passphrase, owner string, exists bool) (*SignatureKeyRequest, error) {
+func NewSignatureKeyRequest(filepath, passphrase, owner string, exists, quorumSigner bool) (*SignatureKeyRequest, error) {
 	err := validateFileSyntax(filepath)
 	if err != nil {
 		return nil, err
 	}
 	rootKeySpec := &SignatureKeyRequest{
-		FilePath:   filepath,
-		Passphrase: passphrase,
-		Algorithm:  SigKeyAlgorithmRSA2048,
-		Owner:      owner,
-		Exists:     exists,
+		FilePath:     filepath,
+		Passphrase:   passphrase,
+		Algorithm:    SigKeyAlgorithmRSA2048,
+		Owner:        owner,
+		Exists:       exists,
+		QuorumSigner: quorumSigner,
 	}
 	if err := validateSignatureKeyRequest(rootKeySpec); err != nil {
 		return nil, err
@@ -131,6 +132,14 @@ const (
 	SigKeyFilePathMinLength   = 1
 	SigKeyFilePathMaxLength   = 255
 	SigKeyAlgorithmRSA2048    = "RSA-2048"
+)
+
+// Master key share validation constants
+const (
+	KeysharePassphraseMinLength = 6
+	KeysharePassphraseMaxLength = 255
+	KeyshareFilePathMinLength   = 1
+	KeyshareFilePathMaxLength   = 255
 )
 
 type contextKey string
@@ -183,9 +192,6 @@ type MasterKeyPartsSpec struct {
 	// This will be converted to comma-separated string
 	KeyShareFiles []string
 
-	// SlotNo is the slot number where the MBK will be imported (0-based)
-	SlotNo int
-
 	// Exists determines if the master key parts files in KeyShareFiles are existing files.
 	Exists bool
 }
@@ -210,7 +216,6 @@ func NewMasterKeyPartsSpec(k int, keyName string, keysharefiles []string, exists
 		K:             uint8(k),
 		KeyName:       keyName,
 		KeyShareFiles: keysharefiles,
-		SlotNo:        3,
 		Exists:        exists,
 	}
 	if err := validateMasterKeyPartsSpec(mkps); err != nil {
@@ -261,6 +266,15 @@ const (
 	HSMFsAll   = 0
 	HSMFsNVRAM = 1
 	HSMFsFlash = 2
+)
+
+// Master Key slot constants
+const (
+	// mainMasterKeySlot is the HSM slot holding the active Master Key.
+	mainMasterKeySlot = 3
+	// backupMasterKeySlot is the HSM slot holding the backup copy of the Master Key
+	// written during the initial import.
+	backupMasterKeySlot = 8
 )
 
 // Threshold configuration constants
@@ -360,7 +374,7 @@ func NewAdditionalAdminRequest(name, filepath, passphrase string, exists, quorum
 // SignatureKeyRequest returns the validated SignatureKeyRequest for this
 // administrator's key file, so it can be passed to GenerateSignatureKey.
 func (r *AdditionalAdminRequest) SignatureKeyRequest() (*SignatureKeyRequest, error) {
-	return NewSignatureKeyRequest(r.FilePath, r.Passphrase, r.Name, r.Exists)
+	return NewSignatureKeyRequest(r.FilePath, r.Passphrase, r.Name, r.Exists, r.QuorumSigner)
 }
 
 // CryptoUnitClaimRequest contains parameters for claiming a crypto unit
@@ -476,6 +490,8 @@ type session struct {
 	id           uintptr
 	CryptoUnitID string
 	Username     string
+	// authUsers are the users authenticated on the session (the quorum signers)
+	authUsers []string
 }
 
 // newSession creates a new session object with a valid pointer and non-empty fields

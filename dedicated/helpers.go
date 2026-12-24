@@ -22,6 +22,19 @@ import (
 	"github.com/IBM/keyprotect-go-client/dedicated/common"
 )
 
+// checkKeyFileExists returns an error when the key file is not accessible
+// or when the path refers to a directory rather than a file.
+func checkKeyFileExists(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("keyfile %q not found or not accessible: %w", path, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("keyfile %q is a directory, expected a file", path)
+	}
+	return nil
+}
+
 // detachedCtx wraps a parent context but is immune to its cancellation.
 // It inherits all Values (auth tokens, request headers, etc.) from the
 // parent, but Done() always returns nil, Err() always returns nil, and
@@ -415,7 +428,8 @@ const adminUserType = "admin"
 // thresholdsFromUnits converts the listed crypto units into their threshold
 // configuration. When cryptoUnitID is not empty only that unit is returned,
 // and an error is returned if it is not part of the instance. A missing or
-// non-positive threshold is reported as 0 (not configured).
+// non-positive threshold is reported as 1 (the default) once the unit is
+// claimed, and as 0 (not configured) while it is still available or reserved.
 func thresholdsFromUnits(units []CryptoUnit, cryptoUnitID string) ([]CryptoUnitThreshold, error) {
 	var result []CryptoUnitThreshold
 	for _, cu := range units {
@@ -423,6 +437,9 @@ func thresholdsFromUnits(units []CryptoUnit, cryptoUnitID string) ([]CryptoUnitT
 			continue
 		}
 		t := CryptoUnitThreshold{CryptoUnitID: cu.ID, State: cu.State}
+		if cu.State != CryptoUnitStateAvailable && cu.State != CryptoUnitStateReserved {
+			t.SignatureThreshold, t.RevocationThreshold = MinThreshold, MinThreshold
+		}
 		if cu.SignatureThreshold != nil && *cu.SignatureThreshold > 0 {
 			t.SignatureThreshold = *cu.SignatureThreshold
 		}
@@ -474,12 +491,6 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) verifyThresholds(ctx con
 		}
 		return nil
 	})
-}
-
-// thresholdNeedsSetting reports whether the threshold request differs from the
-// HSM default of 1/1. A nil request, or one where both values are 1, is skipped.
-func thresholdNeedsSetting(t *ThresholdRequest) bool {
-	return t != nil && (t.SignatureThreshold > 1 || t.RevocationThreshold > 1)
 }
 
 // canSetThreshold reports whether a unit whose state was read in step 1 can
@@ -542,6 +553,22 @@ func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) addAdditionalAdmins(ctx 
 	return nil
 }
 
+// adminCounts returns the number of admins authenticated on the crypto unit's
+// session and the total number of admins on the unit (the SDK equivalent of the
+// CLI's getAdminCounts). CMS compares them with the unit's thresholds.
+func (keyProtectCryptoUnitAPI *KeyProtectCryptoUnitAPI) adminCounts(cryptoUnitID string) (authenticatedAdmins, totalAdmins int, err error) {
+	sess, ok := keyProtectCryptoUnitAPI.sessions.get(cryptoUnitID)
+	if !ok {
+		return 0, 0, fmt.Errorf("not connected to crypto unit %s: call ConnectCryptoUnit first", cryptoUnitID)
+	}
+	users, err := keyProtectCryptoUnitAPI.ListUsers(cryptoUnitID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("failed to retrieve admin counts for crypto unit %s: %w", cryptoUnitID, err)
+	}
+	authenticatedAdmins, totalAdmins = countAdmins(users, sess.authUsers)
+	return authenticatedAdmins, totalAdmins, nil
+}
+
 // userExists reports whether a user with the given name is in users.
 func userExists(users []UserInfo, name string) bool {
 	for _, u := range users {
@@ -584,6 +611,9 @@ func quorumSessionAuths(initial *SignatureKeyRequest, admins []*AdditionalAdminR
 		if a != nil && a.QuorumSigner {
 			auths = append(auths, AuthSpec{Username: a.Name, KeyFile: a.keyFileSpec()})
 		}
+	}
+	if len(auths) == 0 && initial != nil {
+		auths = append(auths, AuthSpec{Username: initialAdminUsername, KeyFile: initial.keyFileSpec()})
 	}
 	if len(auths) > limit {
 		auths = auths[:limit]
